@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bfl-local"
+version = "0.1.0"
+description = "Local Django static analyzer, regression-test recipe generator, and JUnit verifier for Backend Failure Lens."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+sdk = ["bfl-sdk"]
+
+[project.scripts]
+bfl-local = "bfl_local.cli:main"
+
+[tool.setuptools]
+packages = ["bfl_local"]

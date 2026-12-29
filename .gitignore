@@ -1,0 +1,27 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*.so
+
+# Packaging artifacts
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Test caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# macOS / IDE
+.DS_Store
+.vscode/
+.idea/
