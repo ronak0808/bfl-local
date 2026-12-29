@@ -54,6 +54,7 @@ class TestContract:
     expected_list_spec: dict[str, Any] | None = None
     requires_db: bool = True
     multipart_upload: dict[str, Any] | None = None
+    pre_fix_status_code: int | None = None
 
 
 @dataclass(frozen=True)

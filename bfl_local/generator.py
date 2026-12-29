@@ -236,6 +236,20 @@ def _validate_contract_consistency(
             f"Contract '{contract.contract_id}' requires rollback verification, "
             'but WorkflowConfig defines no rollback_import/rollback_fn.'
         )
+    if contract.pre_fix_status_code is not None:
+        if contract.response_mode != 'drf_response':
+            raise GeneratedTestValidationError(
+                f"Contract '{contract.contract_id}' cannot set pre_fix_status_code "
+                "unless response_mode is 'drf_response'."
+            )
+        if (
+            isinstance(contract.pre_fix_status_code, bool)
+            or not isinstance(contract.pre_fix_status_code, int)
+            or not (100 <= contract.pre_fix_status_code <= 599)
+        ):
+            raise GeneratedTestValidationError(
+                f"Contract '{contract.contract_id}' pre_fix_status_code must be an integer between 100 and 599."
+            )
 
 
 def _render_expected_json(
@@ -380,11 +394,16 @@ def _render_test_code(
 
     lines.append('')
     if contract.response_mode == 'drf_response':
+        status_to_assert = (
+            contract.pre_fix_status_code
+            if mode == 'reproduce' and contract.pre_fix_status_code is not None
+            else contract.expected_status
+        )
         lines.extend(
             [
                 f'    response = {call_expr}',
                 '',
-                f'    assert response.status_code == {contract.expected_status}',
+                f'    assert response.status_code == {status_to_assert}',
                 '    assert response.data',
             ]
         )

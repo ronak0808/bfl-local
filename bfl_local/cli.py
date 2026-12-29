@@ -12,6 +12,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -21,9 +22,151 @@ from .models import (
     is_allowed_exception_mapping,
 )
 
+DEFAULT_CONFIG_PATH = Path('.bfl/config.json')
 DEFAULT_APPROVED_STORE_PATH = Path('.bfl/approved_contracts.json')
+DEFAULT_OUT_DIR = 'generated_tests'
 DEFAULT_PYTEST_TIMEOUT = 60
 GENERATOR_VERSION = '1.0'
+
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]+')
+_ALLOWED_CONFIG_KEYS = frozenset(
+    {
+        'settings',
+        'pythonpath',
+        'base_dir',
+        'store',
+        'out_dir',
+        'bootstrap_django',
+        'workflow_config',
+    }
+)
+_CREDENTIAL_CONFIG_KEYS = frozenset(
+    {
+        'api_key',
+        'bfl_api_key',
+        'token',
+        'secret',
+        'password',
+        'passwd',
+        'authorization',
+        'url',
+        'bfl_url',
+        'ingest_url',
+        'bfl_ingest_url',
+    }
+)
+
+
+class ProjectConfigError(ValueError):
+    """Raised when .bfl/config.json is malformed or contains disallowed keys."""
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ProjectConfigError(f'Duplicate JSON key detected: {key!r}.')
+        obj[key] = value
+    return obj
+
+
+def _validate_config_str(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ProjectConfigError(f"Config '{key}' must be a non-empty string.")
+    if _CONTROL_CHARS_RE.search(value):
+        raise ProjectConfigError(f"Config '{key}' must not contain control characters.")
+    return value.strip()
+
+
+def load_project_config(
+    config_path: str | Path | None = None,
+    *,
+    explicit: bool = False,
+) -> dict[str, Any]:
+    """Load and strictly validate optional .bfl/config.json defaults."""
+    target = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    if not target.exists():
+        if explicit:
+            raise ProjectConfigError(f'Configuration file not found: {target}')
+        return {}
+
+    try:
+        raw_text = target.read_text(encoding='utf-8')
+        data = json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
+    except ProjectConfigError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise ProjectConfigError(f'Unable to parse config JSON {target}: {exc}') from exc
+
+    if not isinstance(data, dict):
+        raise ProjectConfigError('Configuration root must be a JSON object.')
+
+    for key in sorted(data.keys()):
+        lowered = str(key).lower()
+        if lowered in _CREDENTIAL_CONFIG_KEYS or any(
+            marker in lowered for marker in ('api_key', 'secret', 'password', 'token')
+        ):
+            raise ProjectConfigError(
+                f"Config key '{key}' is not allowed in {target}. "
+                'Supply BFL URL and API key through environment variables '
+                '(BFL_INGEST_URL, BFL_API_KEY) instead.'
+            )
+    unknown = sorted(set(data.keys()) - _ALLOWED_CONFIG_KEYS)
+    if unknown:
+        raise ProjectConfigError(
+            f'Unknown config key(s): {unknown}. Allowed: {sorted(_ALLOWED_CONFIG_KEYS)}.'
+        )
+
+    validated: dict[str, Any] = {}
+    for key in ('settings', 'base_dir', 'store', 'out_dir'):
+        if key in data:
+            validated[key] = _validate_config_str(data[key], key)
+
+    if 'pythonpath' in data:
+        raw_pp = data['pythonpath']
+        if not isinstance(raw_pp, list) or not all(isinstance(p, str) for p in raw_pp):
+            raise ProjectConfigError("Config 'pythonpath' must be a list of strings.")
+        validated['pythonpath'] = [_validate_config_str(p, 'pythonpath') for p in raw_pp]
+
+    if 'bootstrap_django' in data:
+        raw_boot = data['bootstrap_django']
+        if not isinstance(raw_boot, bool):
+            raise ProjectConfigError("Config 'bootstrap_django' must be a boolean.")
+        validated['bootstrap_django'] = raw_boot
+
+    if 'workflow_config' in data:
+        raw_wc = _validate_config_str(data['workflow_config'], 'workflow_config')
+        if ':' not in raw_wc or not all(part.strip() for part in raw_wc.split(':', 1)):
+            raise ProjectConfigError(
+                "Config 'workflow_config' must be formatted as module.path:ATTR_NAME."
+            )
+        validated['workflow_config'] = raw_wc
+
+    return validated
+
+
+def _resolve_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Merge CLI flags over .bfl/config.json over built-in defaults."""
+    explicit_cfg = getattr(args, 'config', None)
+    try:
+        file_cfg = load_project_config(explicit_cfg, explicit=explicit_cfg is not None)
+    except ProjectConfigError as exc:
+        raise SystemExit(f'error: {exc}') from exc
+
+    cli_pythonpath = getattr(args, 'pythonpath', None) or []
+    return {
+        'settings': getattr(args, 'settings', None) or file_cfg.get('settings'),
+        'pythonpath': cli_pythonpath if cli_pythonpath else list(file_cfg.get('pythonpath', ())),
+        'base_dir': getattr(args, 'base_dir', None) or file_cfg.get('base_dir'),
+        'store': getattr(args, 'store', None) or file_cfg.get('store') or str(DEFAULT_APPROVED_STORE_PATH),
+        'out_dir': getattr(args, 'out_dir', None) or file_cfg.get('out_dir') or DEFAULT_OUT_DIR,
+        'bootstrap_django': (
+            args.bootstrap_django
+            if getattr(args, 'bootstrap_django', None) is not None
+            else bool(file_cfg.get('bootstrap_django', False))
+        ),
+        'workflow_config': getattr(args, 'workflow_config', None) or file_cfg.get('workflow_config'),
+    }
 
 
 def _setup_django(settings_module: str | None, extra_paths: list[str] | None) -> None:
@@ -35,7 +178,8 @@ def _setup_django(settings_module: str | None, extra_paths: list[str] | None) ->
         os.environ['DJANGO_SETTINGS_MODULE'] = settings_module
     if not os.environ.get('DJANGO_SETTINGS_MODULE'):
         raise SystemExit(
-            'error: set DJANGO_SETTINGS_MODULE or pass --settings <module>.'
+            'error: set DJANGO_SETTINGS_MODULE, configure "settings" in .bfl/config.json, '
+            'or pass --settings <module>.'
         )
     import django
 
@@ -76,30 +220,101 @@ def _read_json_file(path_str: str, label: str) -> dict[str, Any]:
     return data
 
 
-def _add_django_args(parser: argparse.ArgumentParser) -> None:
+def _build_sdk_client():
+    from django.conf import settings
+
+    try:
+        from bfl_sdk.client import BFLClient
+        from bfl_sdk.config import BFLConfig
+    except ImportError as exc:
+        raise SystemExit(
+            'error: bfl-sdk is required to fetch incidents or submit verification reports. '
+            'Install it locally with: pip install -e /path/to/bfl-sdk'
+        ) from exc
+
+    raw_cfg = getattr(settings, 'BFL', {})
+    if not isinstance(raw_cfg, dict):
+        raise SystemExit('error: settings.BFL must be a dictionary.')
+    cfg = BFLConfig.from_env(
+        url=raw_cfg.get('url') or None,
+        api_key=raw_cfg.get('api_key') or None,
+        enabled=True,
+        timeout=raw_cfg.get('timeout', 5.0),
+        delivery_mode='sync',
+    )
+    if not cfg.url or not cfg.api_key:
+        raise SystemExit(
+            'error: BFL_INGEST_URL and BFL_API_KEY must be configured to talk to BFL.'
+        )
+    return BFLClient(cfg)
+
+
+def _fetch_incident_from_bfl(incident_id: int, *, client=None) -> tuple[dict[str, Any], Any]:
+    """Fetch minimal project-scoped incident metadata from BFL via bfl-sdk."""
+    if isinstance(incident_id, bool) or not isinstance(incident_id, int) or incident_id <= 0:
+        raise SystemExit('error: --incident-id must be a positive integer.')
+    sdk_client = client if client is not None else _build_sdk_client()
+    status_code, data, fetch_err = sdk_client.fetch_project_incident(incident_id)
+    if fetch_err or status_code != 200 or not isinstance(data, dict):
+        raise SystemExit(
+            f'error: failed to fetch incident #{incident_id} '
+            f'(status={status_code}, reason={fetch_err or "unexpected_response"}).'
+        )
+    if data.get('id') != incident_id:
+        raise SystemExit('error: BFL returned an unexpected incident ID; aborting.')
+    return data, sdk_client
+
+
+def _load_incident_arg(args: argparse.Namespace) -> tuple[dict[str, Any], Any]:
+    """Load incident metadata from --incident-json or fetch via --incident-id."""
+    if getattr(args, 'incident_json', None):
+        return _read_json_file(args.incident_json, 'Incident'), None
+    return _fetch_incident_from_bfl(args.incident_id)
+
+
+def _add_common_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--config',
+        default=None,
+        help='Optional path to project config JSON (defaults to .bfl/config.json).',
+    )
     parser.add_argument(
         '--settings',
         default=None,
-        help='Django settings module (defaults to DJANGO_SETTINGS_MODULE).',
+        help='Django settings module (defaults to config or DJANGO_SETTINGS_MODULE).',
     )
     parser.add_argument(
         '--pythonpath',
         action='append',
-        default=[],
+        default=None,
         help='Additional local directory to prepend to sys.path (repeatable).',
     )
     parser.add_argument(
         '--base-dir',
         default=None,
-        help='Application root directory to inspect (defaults to Django BASE_DIR).',
+        help='Application root directory to inspect (defaults to config or Django BASE_DIR).',
+    )
+
+
+def _add_incident_source_args(parser: argparse.ArgumentParser) -> None:
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument(
+        '--incident-json',
+        help='Path to a local JSON file containing minimal incident metadata.',
+    )
+    src.add_argument(
+        '--incident-id',
+        type=int,
+        help='Fetch minimal incident metadata from BFL using bfl-sdk.',
     )
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
     from .analyzer import analyze_django_app, format_analysis_summary
 
-    _setup_django(args.settings, args.pythonpath)
-    report = analyze_django_app(base_dir=args.base_dir)
+    opts = _resolve_options(args)
+    _setup_django(opts['settings'], opts['pythonpath'])
+    report = analyze_django_app(base_dir=opts['base_dir'])
     json_text = json.dumps(report, indent=2, sort_keys=True) + '\n'
 
     if args.output:
@@ -126,10 +341,11 @@ def _cmd_draft(args: argparse.Namespace) -> int:
         format_draft_summary,
     )
 
-    _setup_django(args.settings, args.pythonpath)
-    incident = _read_json_file(args.incident_json, 'Incident')
+    opts = _resolve_options(args)
+    _setup_django(opts['settings'], opts['pythonpath'])
+    incident, _ = _load_incident_arg(args)
     try:
-        draft = build_draft_contract(incident, base_dir=args.base_dir)
+        draft = build_draft_contract(incident, base_dir=opts['base_dir'])
     except InvalidDraftIncidentError as exc:
         print(f'error: {exc}', file=sys.stderr)
         return 2
@@ -151,15 +367,16 @@ def _cmd_approve(args: argparse.Namespace) -> int:
     from .generator import GeneratedTestValidationError
     from .review_workflow import assemble_approved_recipe
 
-    _setup_django(args.settings, args.pythonpath)
-    config = _load_workflow_config(args.workflow_config)
-    incident = _read_json_file(args.incident_json, 'Incident')
+    opts = _resolve_options(args)
+    _setup_django(opts['settings'], opts['pythonpath'])
+    config = _load_workflow_config(opts['workflow_config'])
+    incident, _ = _load_incident_arg(args)
     decisions = _read_json_file(args.decisions_json, 'Decisions')
-    store_path = Path(args.store)
+    store_path = Path(opts['store'])
 
     try:
         store = load_approved_store(store_path, workflow_config=config)
-        draft = build_draft_contract(incident, base_dir=args.base_dir)
+        draft = build_draft_contract(incident, base_dir=opts['base_dir'])
         recipe, policies_to_save = assemble_approved_recipe(
             draft,
             decisions,
@@ -200,13 +417,14 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         generate_test_for_incident,
     )
 
-    _setup_django(args.settings, args.pythonpath)
-    config = _load_workflow_config(args.workflow_config)
-    incident = _read_json_file(args.incident_json, 'Incident')
+    opts = _resolve_options(args)
+    _setup_django(opts['settings'], opts['pythonpath'])
+    config = _load_workflow_config(opts['workflow_config'])
+    incident, _ = _load_incident_arg(args)
 
     try:
         contracts = load_approved_contracts_by_key(
-            args.store,
+            opts['store'],
             include_registry=False,
             workflow_config=config,
         )
@@ -220,34 +438,12 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         print(f'error: {exc}', file=sys.stderr)
         return 2
 
-    out_dir = Path(args.out_dir)
+    out_dir = Path(opts['out_dir'])
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / generated.filename
     target.write_text(generated.code, encoding='utf-8')
     print(f"Generated {generated.mode} test for '{generated.contract_id}': {target}")
     return 0
-
-
-def _build_sdk_client():
-    from django.conf import settings
-    from bfl_sdk.client import BFLClient
-    from bfl_sdk.config import BFLConfig
-
-    raw_cfg = getattr(settings, 'BFL', {})
-    if not isinstance(raw_cfg, dict):
-        raise SystemExit('error: settings.BFL must be a dictionary.')
-    cfg = BFLConfig.from_env(
-        url=raw_cfg.get('url') or None,
-        api_key=raw_cfg.get('api_key') or None,
-        enabled=True,
-        timeout=raw_cfg.get('timeout', 5.0),
-        delivery_mode='sync',
-    )
-    if not cfg.url or not cfg.api_key:
-        raise SystemExit(
-            'error: BFL_INGEST_URL and BFL_API_KEY must be configured to talk to BFL.'
-        )
-    return BFLClient(cfg)
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -267,35 +463,22 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         sha256_text,
     )
 
-    _setup_django(args.settings, args.pythonpath)
-    config = _load_workflow_config(args.workflow_config)
+    opts = _resolve_options(args)
+    _setup_django(opts['settings'], opts['pythonpath'])
+    config = _load_workflow_config(opts['workflow_config'])
     submit = not args.no_submit
-    client = None
-
-    if args.incident_json:
-        raw_incident = _read_json_file(args.incident_json, 'Incident')
-        incident_id = raw_incident.get('id')
-        if submit:
-            if not isinstance(incident_id, int) or isinstance(incident_id, bool):
-                print('error: incident JSON must include an integer id when submitting.', file=sys.stderr)
-                return 2
-            client = _build_sdk_client()
-    else:
-        incident_id = args.incident_id
-        client = _build_sdk_client()
-        status_code, raw_incident, fetch_err = client.fetch_project_incident(incident_id)
-        if fetch_err or status_code != 200 or not isinstance(raw_incident, dict):
-            print(
-                f'error: failed to fetch incident #{incident_id} '
-                f'(status={status_code}, reason={fetch_err or "unexpected_response"}).',
-                file=sys.stderr,
-            )
+    raw_incident, client = _load_incident_arg(args)
+    incident_id = raw_incident.get('id')
+    if submit and client is None:
+        if not isinstance(incident_id, int) or isinstance(incident_id, bool):
+            print('error: incident JSON must include an integer id when submitting.', file=sys.stderr)
             return 2
+        client = _build_sdk_client()
 
     try:
         validated = validate_incident_metadata(raw_incident)
         contracts = load_approved_contracts_by_key(
-            args.store,
+            opts['store'],
             include_registry=False,
             workflow_config=config,
         )
@@ -329,27 +512,27 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f'error: {exc}', file=sys.stderr)
         return 2
 
-    out_dir = Path(args.out_dir)
+    out_dir = Path(opts['out_dir'])
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / generated.filename
     target.write_text(generated.code, encoding='utf-8')
     test_sha256 = sha256_text(generated.code)
 
     env_overrides: dict[str, str] = {}
-    if args.pythonpath:
+    if opts['pythonpath']:
         existing = os.environ.get('PYTHONPATH', '')
-        parts = [str(Path(p).resolve()) for p in args.pythonpath]
+        parts = [str(Path(p).resolve()) for p in opts['pythonpath']]
         if existing:
             parts.append(existing)
         env_overrides['PYTHONPATH'] = os.pathsep.join(parts)
-    if args.settings:
-        env_overrides['DJANGO_SETTINGS_MODULE'] = args.settings
+    if opts['settings']:
+        env_overrides['DJANGO_SETTINGS_MODULE'] = opts['settings']
 
     exit_code, output, junit_xml = run_local_pytest(
         target,
         timeout_seconds=args.timeout,
         env_overrides=env_overrides or None,
-        bootstrap_django=args.bootstrap_django,
+        bootstrap_django=opts['bootstrap_django'],
     )
     if exit_code is None:
         result, category, summary = 'blocked', 'timeout', safe_summary(output)
@@ -364,6 +547,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             junit_xml=junit_xml,
             forbidden_patterns=contract.forbidden_response_patterns,
             extra_fixture_markers=config.fixture_error_markers,
+            pre_fix_status_code=contract.pre_fix_status_code,
+            expected_status=contract.expected_status,
         )
 
     payload = {
@@ -394,23 +579,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest='command', required=True)
 
     p_analyze = sub.add_parser('analyze', help='Run read-only static analysis of a Django app.')
-    _add_django_args(p_analyze)
+    _add_common_args(p_analyze)
     p_analyze.add_argument('--format', choices=('text', 'json'), default='text')
     p_analyze.add_argument('--output', default=None)
     p_analyze.add_argument('--force', action='store_true')
     p_analyze.set_defaults(func=_cmd_analyze)
 
     p_draft = sub.add_parser('draft', help='Build an incident-guided draft recipe.')
-    _add_django_args(p_draft)
-    p_draft.add_argument('--incident-json', required=True)
+    _add_common_args(p_draft)
+    _add_incident_source_args(p_draft)
     p_draft.add_argument('--format', choices=('text', 'json'), default='text')
     p_draft.set_defaults(func=_cmd_draft)
 
     p_approve = sub.add_parser('approve', help='Review and approve a recipe into JSON storage.')
-    _add_django_args(p_approve)
-    p_approve.add_argument('--incident-json', required=True)
+    _add_common_args(p_approve)
+    _add_incident_source_args(p_approve)
     p_approve.add_argument('--decisions-json', required=True)
-    p_approve.add_argument('--store', default=str(DEFAULT_APPROVED_STORE_PATH))
+    p_approve.add_argument('--store', default=None)
     p_approve.add_argument('--approve', action='store_true')
     p_approve.add_argument('--use-policies', action='store_true')
     p_approve.add_argument('--save-policies', action='store_true')
@@ -419,25 +604,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.set_defaults(func=_cmd_approve)
 
     p_gen = sub.add_parser('generate', help='Generate a pytest regression or reproduce test.')
-    _add_django_args(p_gen)
-    p_gen.add_argument('--incident-json', required=True)
-    p_gen.add_argument('--store', default=str(DEFAULT_APPROVED_STORE_PATH))
+    _add_common_args(p_gen)
+    _add_incident_source_args(p_gen)
+    p_gen.add_argument('--store', default=None)
     p_gen.add_argument('--mode', choices=('reproduce', 'regression'), default='regression')
-    p_gen.add_argument('--out-dir', default='generated_tests')
+    p_gen.add_argument('--out-dir', default=None)
     p_gen.add_argument('--workflow-config', default=None)
     p_gen.set_defaults(func=_cmd_generate)
 
     p_ver = sub.add_parser('verify', help='Generate, execute locally, and classify a pytest test.')
-    _add_django_args(p_ver)
-    src = p_ver.add_mutually_exclusive_group(required=True)
-    src.add_argument('--incident-json')
-    src.add_argument('--incident-id', type=int)
-    p_ver.add_argument('--store', default=str(DEFAULT_APPROVED_STORE_PATH))
+    _add_common_args(p_ver)
+    _add_incident_source_args(p_ver)
+    p_ver.add_argument('--store', default=None)
     p_ver.add_argument('--phase', choices=('reproduction', 'fixed', 'reintroduced'), default='reproduction')
-    p_ver.add_argument('--out-dir', default='generated_tests')
+    p_ver.add_argument('--out-dir', default=None)
     p_ver.add_argument('--timeout', type=int, default=DEFAULT_PYTEST_TIMEOUT)
     p_ver.add_argument('--no-submit', action='store_true')
-    p_ver.add_argument('--bootstrap-django', action='store_true')
+    p_ver.add_argument('--bootstrap-django', action='store_true', default=None)
     p_ver.add_argument('--workflow-config', default=None)
     p_ver.set_defaults(func=_cmd_verify)
 

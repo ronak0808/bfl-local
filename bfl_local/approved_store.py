@@ -59,6 +59,7 @@ _ALLOWED_CONTRACT_KEYS = frozenset(
         'pre_fix_exception_import',
         'pre_fix_exception_name',
         'expected_status',
+        'pre_fix_status_code',
         'expected_json_template',
         'verify_no_partial_db',
         'absent_skus',
@@ -329,6 +330,15 @@ def validate_approved_recipe(
             'drf_response recipes must include at least one forbidden_response_patterns entry.'
         )
 
+    raw_pre_fix_status = recipe.get('pre_fix_status_code')
+    pre_fix_status_code: int | None = None
+    if raw_pre_fix_status is not None:
+        if response_mode != 'drf_response':
+            raise ApprovedStoreError(
+                'pre_fix_status_code is supported only for drf_response recipes.'
+            )
+        pre_fix_status_code = _require_int(raw_pre_fix_status, 'pre_fix_status_code')
+
     raw_list_spec = recipe.get('expected_list_spec')
     expected_list_spec: dict[str, Any] | None = None
     if raw_list_spec is not None:
@@ -429,6 +439,8 @@ def validate_approved_recipe(
         normalized['requires_db'] = requires_db
     if multipart_upload is not None:
         normalized['multipart_upload'] = multipart_upload
+    if pre_fix_status_code is not None:
+        normalized['pre_fix_status_code'] = pre_fix_status_code
 
     # Reject secret-like literals in all non-regex fields.
     secret_check_copy = {
@@ -471,6 +483,7 @@ def recipe_to_test_contract(
         expected_list_spec=norm.get('expected_list_spec'),
         requires_db=norm.get('requires_db', True),
         multipart_upload=norm.get('multipart_upload'),
+        pre_fix_status_code=norm.get('pre_fix_status_code'),
     )
 
 

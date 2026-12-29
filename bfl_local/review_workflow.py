@@ -28,6 +28,7 @@ _ALLOWED_DECISION_KEYS = frozenset(
         'response_mode',
         'requires_db',
         'expected_status',
+        'pre_fix_status_code',
         'expected_json_template',
         'expected_list_spec',
         'json_body',
@@ -219,6 +220,10 @@ def assemble_approved_recipe(
     else:
         multipart_upload = None
 
+    pre_fix_status_code = decisions.get('pre_fix_status_code')
+    if 'pre_fix_status_code' in decisions and pre_fix_status_code is not None:
+        provenance['pre_fix_status_code'] = 'developer_approved'
+
     if 'json_body' in decisions:
         json_body = decisions['json_body']
         provenance['json_body'] = 'developer_approved'
@@ -350,6 +355,8 @@ def assemble_approved_recipe(
         raw_recipe['requires_db'] = requires_db
     if multipart_upload is not None:
         raw_recipe['multipart_upload'] = multipart_upload
+    if pre_fix_status_code is not None:
+        raw_recipe['pre_fix_status_code'] = pre_fix_status_code
 
     normalized = validate_approved_recipe(raw_recipe, workflow_config=config)
     contract = recipe_to_test_contract(normalized, workflow_config=config)

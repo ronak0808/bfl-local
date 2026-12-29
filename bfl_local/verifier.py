@@ -30,6 +30,10 @@ _DRF_MATCH_ASSERT_RE = re.compile(
     r'^(?:AssertionError:\s*)?assert not <re\.Match object\b',
     re.IGNORECASE,
 )
+_DRF_STATUS_ASSERT_RE = re.compile(
+    r'^(?:AssertionError:\s*)?assert\s+(\d{3})\s*==\s*(\d{3})\b',
+    re.IGNORECASE,
+)
 
 
 def sha256_text(text: str) -> str:
@@ -109,6 +113,30 @@ def parse_junit_result(junit_xml: str | None) -> dict[str, Any]:
     }
 
 
+def _is_expected_drf_status_failure(
+    parsed: dict[str, Any],
+    pre_fix_status_code: int | None,
+    expected_status: int | None,
+) -> bool:
+    """Confirm an assert <actual> == <expected> failure matches the status transition."""
+    if (
+        pre_fix_status_code is None
+        or expected_status is None
+        or pre_fix_status_code == expected_status
+    ):
+        return False
+    if not parsed.get('valid') or parsed.get('failure_count') != 1:
+        return False
+    if parsed.get('exception_class') not in (None, 'AssertionError'):
+        return False
+    msg = (parsed.get('failure_message') or '').strip()
+    first_line = msg.splitlines()[0].strip() if msg else ''
+    match = _DRF_STATUS_ASSERT_RE.match(first_line)
+    if not match:
+        return False
+    return int(match.group(1)) == pre_fix_status_code and int(match.group(2)) == expected_status
+
+
 def _is_expected_drf_pattern_failure(
     parsed: dict[str, Any],
     forbidden_patterns: tuple[str, ...] = (),
@@ -170,6 +198,8 @@ def classify_pytest_outcome(
     junit_xml: str | None = None,
     forbidden_patterns: tuple[str, ...] = (),
     extra_fixture_markers: tuple[str, ...] = (),
+    pre_fix_status_code: int | None = None,
+    expected_status: int | None = None,
 ) -> tuple[str, str, str]:
     """Classify local pytest execution using structured JUnit XML when available."""
     effective_mode = generator_mode or ('reproduce' if phase == 'reproduction' else 'regression')
@@ -224,7 +254,11 @@ def classify_pytest_outcome(
                     'Missing structured JUnit XML result for reintroduced verification.',
                 )
             if response_mode == 'drf_response':
-                if _is_expected_drf_pattern_failure(parsed, forbidden_patterns):
+                if _is_expected_drf_pattern_failure(
+                    parsed, forbidden_patterns
+                ) or _is_expected_drf_status_failure(
+                    parsed, pre_fix_status_code, expected_status
+                ):
                     return 'passed', 'original_bug', safe_summary(parsed['failure_message'])
                 msg_lower = parsed['failure_message'].lower()
                 if msg_lower.startswith('assert ') or parsed['exception_class'] == 'AssertionError':
