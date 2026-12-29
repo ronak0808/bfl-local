@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,14 +7,31 @@ name = "bfl-local"
 version = "0.1.0"
 description = "Local Django static analyzer, regression-test recipe generator, and JUnit verifier for Backend Failure Lens."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rounak Runwal" }]
 requires-python = ">=3.11"
 dependencies = []
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: Django",
+    "Framework :: Pytest",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
 
 [project.optional-dependencies]
-sdk = ["bfl-sdk"]
+sdk = ["bfl-sdk>=0.1.0,<0.2.0"]
 
 [project.scripts]
 bfl-local = "bfl_local.cli:main"
+
+[project.urls]
+Repository = "https://github.com/ronak0808/bfl-local"
+Issues = "https://github.com/ronak0808/bfl-local/issues"
 
 [tool.setuptools]
 packages = ["bfl_local"]

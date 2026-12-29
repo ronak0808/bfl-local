@@ -2,26 +2,44 @@
 
 Local Django static analyzer, incident-guided draft builder, approved JSON recipe workflow, deterministic `pytest` regression-test generator, and structured JUnit XML verifier for **Backend Failure Lens (BFL)**.
 
-> **Status:** Local development package only — **not** published on PyPI.
+> **Status:** Version `0.1.0` prepared for release (MIT License) — **not yet published** on PyPI or GitHub Releases.
 
-`bfl-local` is independent from `bfl-benchmark-app` and `bfl-sdk`. All source inspection, recipe approval, test generation, and test execution stay strictly on the developer's machine.
+`bfl-local` is a standalone package independent from `bfl-sdk`. All source inspection, recipe approval, test generation, and test execution stay strictly on the developer's machine.
 
 ## Installation
 
-Install from a local wheel or editable checkout into your Django project's virtual environment:
+> **Release status:** Version `0.1.0` is prepared for release under the MIT License and is **not yet published** on PyPI or GitHub Releases.
+
+### From release wheel files (recommended once released)
+
+Install `bfl-local` by itself for offline workflows (`--incident-json` and `--no-submit`), or install both wheels together to enable `--incident-id` fetching and verification report submission:
 
 ```bash
-# From a locally built wheel
+# Offline workflow only (no bfl-sdk required)
 pip install /path/to/bfl_local-0.1.0-py3-none-any.whl
 
-# Or editable checkout for development
-pip install -e /path/to/bfl-local
+# Full workflow with BFL server integration
+pip install /path/to/bfl_sdk-0.1.0-py3-none-any.whl /path/to/bfl_local-0.1.0-py3-none-any.whl
 ```
 
-Optional: to fetch incidents from BFL (`--incident-id`) or submit verification summaries, also install `bfl-sdk` locally:
+Verify checksums against the published `SHA256SUMS.txt` before installing.
+
+### Local development installation
 
 ```bash
+pip install -e /path/to/bfl-local
+# Optional, for --incident-id and verification report submission:
 pip install -e /path/to/bfl-sdk
+```
+
+### Future PyPI installation
+
+Once both packages are published to PyPI:
+
+```bash
+pip install bfl-local
+# Or with optional SDK integration (bfl-sdk>=0.1.0,<0.2.0):
+pip install "bfl-local[sdk]"
 ```
 
 `bfl-local` declares zero mandatory runtime dependencies (`requires-python = ">=3.11"`). `bfl-local --help` and `<command> --help` work without Django installed; analysis, approval, generation, and verification commands require your host project's Django, Django REST Framework, and `pytest`.

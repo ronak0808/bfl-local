@@ -229,7 +229,8 @@ def _build_sdk_client():
     except ImportError as exc:
         raise SystemExit(
             'error: bfl-sdk is required to fetch incidents or submit verification reports. '
-            'Install it locally with: pip install -e /path/to/bfl-sdk'
+            'Install bfl-sdk>=0.1.0,<0.2.0 via pip install from a release wheel '
+            '(or pip install -e /path/to/bfl-sdk for local development).'
         ) from exc
 
     raw_cfg = getattr(settings, 'BFL', {})
