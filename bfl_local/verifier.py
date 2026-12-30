@@ -22,6 +22,26 @@ from .analyzer import redact_secret_text
 GENERATOR_VERSION = '1.0'
 MAX_SUMMARY_LENGTH = 500
 DEFAULT_PYTEST_TIMEOUT = 60
+SUPPORTED_TEST_DBS = frozenset({'default', 'sqlite'})
+
+_DOTTED_MODULE_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$')
+_POSTGRES_ONLY_FIELD_TYPES = frozenset(
+    {
+        'ArrayField',
+        'HStoreField',
+        'CICharField',
+        'CIEmailField',
+        'CITextField',
+        'IntegerRangeField',
+        'BigIntegerRangeField',
+        'DecimalRangeField',
+        'DateTimeRangeField',
+        'DateRangeField',
+        'SearchVectorField',
+        'SearchQueryField',
+        'SearchRankField',
+    }
+)
 
 _EXC_PREFIX_RE = re.compile(
     r'^([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*(?::|$)'
@@ -301,14 +321,74 @@ def classify_pytest_outcome(
     )
 
 
+def check_sqlite_compatibility(models: list[Any] | None = None) -> list[dict[str, str]]:
+    """Inspect Django models for PostgreSQL-only field types incompatible with SQLite."""
+    if models is None:
+        from django.apps import apps
+
+        models = list(apps.get_models())
+
+    incompatible: list[dict[str, str]] = []
+    for model in models:
+        label = getattr(getattr(model, '_meta', None), 'label', getattr(model, '__name__', 'unknown'))
+        for field in model._meta.get_fields():
+            field_cls = type(field)
+            field_type = field_cls.__name__
+            module_name = getattr(field_cls, '__module__', '')
+            if field_type in _POSTGRES_ONLY_FIELD_TYPES or module_name.startswith(
+                'django.contrib.postgres.'
+            ):
+                incompatible.append(
+                    {
+                        'model': str(label),
+                        'field': str(getattr(field, 'name', '?')),
+                        'type': str(field_type),
+                    }
+                )
+    return incompatible
+
+
+def write_sqlite_settings_shim(orig_settings: str, target_dir: str | Path) -> str:
+    """Write an ephemeral ``_bfl_test_settings.py`` overriding ``DATABASES`` to SQLite."""
+    cleaned = (orig_settings or '').strip()
+    if not cleaned or not _DOTTED_MODULE_RE.fullmatch(cleaned):
+        raise ValueError(
+            'Invalid or missing DJANGO_SETTINGS_MODULE for --test-db sqlite.'
+        )
+    shim_path = Path(target_dir) / '_bfl_test_settings.py'
+    shim_path.write_text(
+        f'from {cleaned} import *  # noqa: F401,F403\n\n'
+        'DATABASES = {\n'
+        "    'default': {\n"
+        "        'ENGINE': 'django.db.backends.sqlite3',\n"
+        "        'NAME': ':memory:',\n"
+        '    }\n'
+        '}\n',
+        encoding='utf-8',
+    )
+    return '_bfl_test_settings'
+
+
 def run_local_pytest(
     test_path: Path,
     timeout_seconds: int = DEFAULT_PYTEST_TIMEOUT,
     *,
     env_overrides: dict[str, str] | None = None,
     bootstrap_django: bool = False,
+    test_db: str = 'default',
 ) -> tuple[int | None, str, str | None]:
-    """Execute one generated pytest file locally with BFL reporting disabled."""
+    """Execute one generated pytest file locally with BFL reporting disabled.
+
+    When ``test_db='sqlite'``, writes an ephemeral ``_bfl_test_settings.py`` shim
+    inside the temporary directory that imports the host settings module and
+    overrides ``DATABASES`` to an in-memory SQLite database. Host settings files
+    are never modified.
+    """
+    if test_db not in SUPPORTED_TEST_DBS:
+        raise ValueError(
+            f"Unsupported test_db {test_db!r}; expected one of {sorted(SUPPORTED_TEST_DBS)}."
+        )
+
     env = {
         **os.environ,
         'BFL_ENABLED': 'false',
@@ -319,6 +399,18 @@ def run_local_pytest(
         env.update(env_overrides)
 
     with tempfile.TemporaryDirectory(prefix='bfl_pytest_') as tmp_dir:
+        if test_db == 'sqlite':
+            orig_settings = (env.get('DJANGO_SETTINGS_MODULE') or '').strip()
+            try:
+                shim_module = write_sqlite_settings_shim(orig_settings, tmp_dir)
+            except ValueError as exc:
+                return None, str(exc), None
+            existing_pp = env.get('PYTHONPATH', '')
+            env['PYTHONPATH'] = (
+                f'{tmp_dir}{os.pathsep}{existing_pp}' if existing_pp else tmp_dir
+            )
+            env['DJANGO_SETTINGS_MODULE'] = shim_module
+
         junit_path = Path(tmp_dir) / 'junit.xml'
         if bootstrap_django:
             boot_code = (

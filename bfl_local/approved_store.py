@@ -17,6 +17,7 @@ from typing import Any, Mapping
 
 from .analyzer import redact_secret_text
 from .models import (
+    SUPPORTED_AUTH_MODES,
     ContractMatch,
     TestContract,
     WorkflowConfig,
@@ -24,6 +25,7 @@ from .models import (
     is_safe_explicit_exception_import,
     resolve_workflow_config,
     validate_multipart_upload,
+    validate_path_kwargs,
 )
 
 APPROVED_SCHEMA_VERSION = '1.0'
@@ -39,6 +41,7 @@ _SAFE_EXC_IMPORT_RE = re.compile(
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]+')
 
 _SUPPORTED_RESPONSE_MODES = frozenset({'exception', 'drf_response'})
+_SUPPORTED_TEST_CLIENTS = frozenset({'auto', 'drf', 'django'})
 _SUPPORTED_REQUEST_METHODS = frozenset({'get', 'post', 'put', 'patch', 'delete'})
 _VALID_PROVENANCE = frozenset({'discovered', 'inferred', 'developer_approved'})
 
@@ -67,6 +70,10 @@ _ALLOWED_CONTRACT_KEYS = frozenset(
         'response_mode',
         'forbidden_response_patterns',
         'expected_list_spec',
+        'test_client',
+        'auth_user_ctx_key',
+        'path_kwargs',
+        'auth_mode',
         'provenance',
     }
 )
@@ -330,6 +337,60 @@ def validate_approved_recipe(
             'drf_response recipes must include at least one forbidden_response_patterns entry.'
         )
 
+    raw_test_client = recipe.get('test_client', 'auto')
+    test_client = _require_str(raw_test_client, 'test_client').strip().lower()
+    if test_client not in _SUPPORTED_TEST_CLIENTS:
+        raise ApprovedStoreError(
+            f'test_client must be one of {sorted(_SUPPORTED_TEST_CLIENTS)}.'
+        )
+    if test_client == 'django' and response_mode == 'drf_response':
+        raise ApprovedStoreError(
+            "test_client='django' cannot be combined with response_mode='drf_response'."
+        )
+
+    raw_auth_key = recipe.get('auth_user_ctx_key')
+    auth_user_ctx_key: str | None = None
+    if raw_auth_key is not None:
+        auth_user_ctx_key = _require_str(raw_auth_key, 'auth_user_ctx_key').strip()
+        if not _SIMPLE_FIELD_RE.fullmatch(auth_user_ctx_key):
+            raise ApprovedStoreError(
+                'auth_user_ctx_key must be a valid identifier.'
+            )
+        if not requires_db:
+            raise ApprovedStoreError(
+                'auth_user_ctx_key requires requires_db=true.'
+            )
+        if fixture_key == 'no_fixture':
+            raise ApprovedStoreError(
+                "auth_user_ctx_key cannot be used with fixture_key='no_fixture'."
+            )
+
+    path_kwargs = validate_path_kwargs(
+        recipe.get('path_kwargs'),
+        error_cls=ApprovedStoreError,
+    )
+
+    raw_auth_mode = recipe.get('auth_mode')
+    if raw_auth_mode is None:
+        auth_mode = 'fixture' if auth_user_ctx_key is not None else 'none'
+    else:
+        auth_mode = _require_str(raw_auth_mode, 'auth_mode').strip().lower()
+    if auth_mode not in SUPPORTED_AUTH_MODES:
+        raise ApprovedStoreError(
+            f'auth_mode must be one of {sorted(SUPPORTED_AUTH_MODES)}.'
+        )
+    if auth_mode == 'test_user':
+        if not requires_db:
+            raise ApprovedStoreError('auth_mode=test_user requires requires_db=true.')
+        if auth_user_ctx_key is not None:
+            raise ApprovedStoreError(
+                "auth_mode='test_user' cannot be combined with auth_user_ctx_key."
+            )
+    elif auth_mode == 'fixture' and auth_user_ctx_key is None:
+        raise ApprovedStoreError(
+            "auth_mode='fixture' requires auth_user_ctx_key."
+        )
+
     raw_pre_fix_status = recipe.get('pre_fix_status_code')
     pre_fix_status_code: int | None = None
     if raw_pre_fix_status is not None:
@@ -441,6 +502,14 @@ def validate_approved_recipe(
         normalized['multipart_upload'] = multipart_upload
     if pre_fix_status_code is not None:
         normalized['pre_fix_status_code'] = pre_fix_status_code
+    if 'test_client' in recipe or test_client != 'auto':
+        normalized['test_client'] = test_client
+    if auth_user_ctx_key is not None:
+        normalized['auth_user_ctx_key'] = auth_user_ctx_key
+    if path_kwargs is not None:
+        normalized['path_kwargs'] = path_kwargs
+    if 'auth_mode' in recipe or (auth_mode == 'test_user'):
+        normalized['auth_mode'] = auth_mode
 
     # Reject secret-like literals in all non-regex fields.
     secret_check_copy = {
@@ -484,6 +553,10 @@ def recipe_to_test_contract(
         requires_db=norm.get('requires_db', True),
         multipart_upload=norm.get('multipart_upload'),
         pre_fix_status_code=norm.get('pre_fix_status_code'),
+        test_client=norm.get('test_client', 'auto'),
+        auth_user_ctx_key=norm.get('auth_user_ctx_key'),
+        path_kwargs=norm.get('path_kwargs'),
+        auth_mode=norm.get('auth_mode', 'fixture' if norm.get('auth_user_ctx_key') else 'none'),
     )
 
 

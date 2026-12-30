@@ -57,6 +57,37 @@ def run_fixture(fixture_key: str) -> dict[str, Any]:
     return DEFAULT_FIXTURE_BUILDERS[fixture_key]()
 
 
+def create_test_user(username: str = 'bfl-test-user'):
+    """Create (or reuse) a minimal test user with an unusable password for force_login()."""
+    from django.contrib.auth import get_user_model
+
+    user_model = get_user_model()
+    required_fields = tuple(getattr(user_model, 'REQUIRED_FIELDS', ()))
+    unsupported_required = [field for field in required_fields if field != 'email']
+    if unsupported_required:
+        raise RuntimeError(
+            f'Custom user model {user_model._meta.label} requires extra field(s) '
+            f'{unsupported_required}; supply a custom WorkflowConfig fixture instead.'
+        )
+
+    username_field = getattr(user_model, 'USERNAME_FIELD', 'username')
+    defaults: dict[str, Any] = {}
+    if 'email' in required_fields and username_field != 'email':
+        defaults['email'] = f'{username}@example.invalid'
+    lookup_value = (
+        f'{username}@example.invalid'
+        if username_field == 'email' and '@' not in username
+        else username
+    )
+    user, _ = user_model.objects.get_or_create(
+        **{username_field: lookup_value},
+        defaults=defaults,
+    )
+    user.set_unusable_password()
+    user.save(update_fields=['password'])
+    return user
+
+
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
     return struct.pack('>I', len(data)) + chunk_type + data + struct.pack('>I', crc)

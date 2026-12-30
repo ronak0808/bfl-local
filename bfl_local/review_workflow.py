@@ -41,6 +41,10 @@ _ALLOWED_DECISION_KEYS = frozenset(
         'absent_skus',
         'preserved_sku',
         'forbidden_response_patterns',
+        'test_client',
+        'auth_user_ctx_key',
+        'path_kwargs',
+        'auth_mode',
         'rollback_policy',
         'credential_redaction_policy',
         'missing_field_policy',
@@ -224,6 +228,19 @@ def assemble_approved_recipe(
     if 'pre_fix_status_code' in decisions and pre_fix_status_code is not None:
         provenance['pre_fix_status_code'] = 'developer_approved'
 
+    test_client = decisions.get('test_client', 'auto')
+    if 'test_client' in decisions:
+        provenance['test_client'] = 'developer_approved'
+    auth_user_ctx_key = decisions.get('auth_user_ctx_key')
+    if 'auth_user_ctx_key' in decisions and auth_user_ctx_key is not None:
+        provenance['auth_user_ctx_key'] = 'developer_approved'
+    path_kwargs = decisions.get('path_kwargs')
+    if 'path_kwargs' in decisions and path_kwargs is not None:
+        provenance['path_kwargs'] = 'developer_approved'
+    auth_mode = decisions.get('auth_mode')
+    if 'auth_mode' in decisions and auth_mode is not None:
+        provenance['auth_mode'] = 'developer_approved'
+
     if 'json_body' in decisions:
         json_body = decisions['json_body']
         provenance['json_body'] = 'developer_approved'
@@ -357,6 +374,14 @@ def assemble_approved_recipe(
         raw_recipe['multipart_upload'] = multipart_upload
     if pre_fix_status_code is not None:
         raw_recipe['pre_fix_status_code'] = pre_fix_status_code
+    if 'test_client' in decisions:
+        raw_recipe['test_client'] = test_client
+    if auth_user_ctx_key is not None:
+        raw_recipe['auth_user_ctx_key'] = auth_user_ctx_key
+    if path_kwargs is not None:
+        raw_recipe['path_kwargs'] = path_kwargs
+    if auth_mode is not None:
+        raw_recipe['auth_mode'] = auth_mode
 
     normalized = validate_approved_recipe(raw_recipe, workflow_config=config)
     contract = recipe_to_test_contract(normalized, workflow_config=config)

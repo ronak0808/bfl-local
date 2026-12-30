@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -169,21 +170,44 @@ def _resolve_options(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def _setup_django(settings_module: str | None, extra_paths: list[str] | None) -> None:
+def _setup_django(
+    settings_module: str | None,
+    extra_paths: list[str] | None,
+    *,
+    test_db: str = 'default',
+) -> str:
     for entry in reversed(extra_paths or ()):
         resolved = str(Path(entry).resolve())
         if resolved not in sys.path:
             sys.path.insert(0, resolved)
     if settings_module:
         os.environ['DJANGO_SETTINGS_MODULE'] = settings_module
-    if not os.environ.get('DJANGO_SETTINGS_MODULE'):
+    orig_settings = os.environ.get('DJANGO_SETTINGS_MODULE')
+    if not orig_settings:
         raise SystemExit(
             'error: set DJANGO_SETTINGS_MODULE, configure "settings" in .bfl/config.json, '
             'or pass --settings <module>.'
         )
+    if test_db == 'sqlite':
+        import atexit
+        import shutil
+        import tempfile
+
+        from .verifier import write_sqlite_settings_shim
+
+        shim_dir = tempfile.mkdtemp(prefix='bfl_settings_')
+        atexit.register(shutil.rmtree, shim_dir, True)
+        try:
+            shim_module = write_sqlite_settings_shim(orig_settings, shim_dir)
+        except ValueError as exc:
+            raise SystemExit(f'error: {exc}') from exc
+        if shim_dir not in sys.path:
+            sys.path.insert(0, shim_dir)
+        os.environ['DJANGO_SETTINGS_MODULE'] = shim_module
     import django
 
     django.setup()
+    return orig_settings
 
 
 def _load_workflow_config(spec: str | None) -> WorkflowConfig:
@@ -447,6 +471,365 @@ def _cmd_generate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _infer_exception_import(exc_type: str) -> str:
+    """Return a safe explicit import statement for known Django/DRF exceptions."""
+    import builtins
+
+    if hasattr(builtins, exc_type):
+        return ''
+    for mod_name in ('django.core.exceptions', 'django.db', 'rest_framework.exceptions'):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if hasattr(mod, exc_type):
+            return f'from {mod_name} import {exc_type}'
+    return ''
+
+
+def _prompt_with_default(prompt_text: str, default: str | None = None) -> str:
+    suffix = f' [{default}]' if default not in (None, '') else ''
+    raw = input(f'{prompt_text}{suffix}: ').strip()
+    if not raw and default is not None:
+        return default
+    return raw
+
+
+def _build_pytest_env(
+    opts: dict[str, Any],
+    *,
+    settings_module: str | None = None,
+) -> dict[str, str]:
+    env_overrides: dict[str, str] = {}
+    if opts['pythonpath']:
+        existing = os.environ.get('PYTHONPATH', '')
+        parts = [str(Path(p).resolve()) for p in opts['pythonpath']]
+        if existing:
+            parts.append(existing)
+        env_overrides['PYTHONPATH'] = os.pathsep.join(parts)
+    effective_settings = settings_module or opts['settings']
+    if effective_settings:
+        env_overrides['DJANGO_SETTINGS_MODULE'] = effective_settings
+    return env_overrides
+
+
+def _check_sqlite_or_error(test_db: str) -> int:
+    if test_db != 'sqlite':
+        return 0
+    from .verifier import check_sqlite_compatibility
+
+    incompatible = check_sqlite_compatibility()
+    if incompatible:
+        details = ', '.join(
+            f"{item['model']}.{item['field']} ({item['type']})" for item in incompatible
+        )
+        print(
+            f'error: --test-db sqlite is incompatible with PostgreSQL-only model field(s): {details}',
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
+def _cmd_wizard(args: argparse.Namespace) -> int:
+    from .approved_store import (
+        ApprovedStoreError,
+        load_approved_store,
+        save_approved_contract,
+    )
+    from .draft_builder import InvalidDraftIncidentError, build_draft_contract
+    from .generator import (
+        GeneratedTestValidationError,
+        generate_test_for_incident,
+        validate_incident_metadata,
+    )
+    from .review_workflow import assemble_approved_recipe
+    from .verifier import (
+        classify_pytest_outcome,
+        run_local_pytest,
+        safe_summary,
+        sha256_text,
+    )
+
+    opts = _resolve_options(args)
+    orig_settings = _setup_django(opts['settings'], opts['pythonpath'], test_db=args.test_db)
+    if _check_sqlite_or_error(args.test_db) != 0:
+        return 2
+
+    config = _load_workflow_config(opts['workflow_config'])
+    submit = not args.no_submit
+    raw_incident, client = _load_incident_arg(args)
+    incident_id = raw_incident.get('id')
+    if submit and client is None:
+        if not isinstance(incident_id, int) or isinstance(incident_id, bool):
+            print('error: incident JSON must include an integer id when submitting.', file=sys.stderr)
+            return 2
+        client = _build_sdk_client()
+
+    try:
+        validated = validate_incident_metadata(raw_incident)
+        draft = build_draft_contract(validated, base_dir=opts['base_dir'])
+    except (InvalidDraftIncidentError, ValueError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+
+    if not draft.get('match', {}).get('matched'):
+        print(
+            f"error: {draft.get('match', {}).get('reason') or 'Could not uniquely match endpoint.'}",
+            file=sys.stderr,
+        )
+        return 2
+
+    ep = draft['endpoint']
+    repro = draft['reproduction_proposal']
+    exc_type = validated['exception_type']
+    response_mode = repro['response_mode']['value']
+    requires_login = bool(ep.get('requires_login', {}).get('value', False))
+    test_client = 'drf' if importlib.util.find_spec('rest_framework') is not None else 'django'
+    path_converters = list(ep.get('path_converters', {}).get('value') or ())
+    suggested_path_kwargs = (
+        repro.get('path_params', {}).get('value', {}).get('values')
+        if isinstance(repro.get('path_params', {}).get('value'), dict)
+        else None
+    )
+
+    print('BFL Guided Wizard Summary')
+    print(f"  Incident: #{validated['id']} {validated['method']} /{validated['route']} ({exc_type})")
+    print(f"  Endpoint: {ep['view_name']['value']} | url_name={ep['url_name']['value']}")
+    print(f"  Detected client: {test_client} | requires_login={requires_login} | test_db={args.test_db}")
+
+    decisions: dict[str, Any] = {
+        'fixture_key': 'no_fixture',
+        'requires_db': True,
+        'response_mode': response_mode,
+        'test_client': test_client,
+    }
+
+    if response_mode == 'exception':
+        exc_import = _infer_exception_import(exc_type)
+        if exc_import:
+            decisions['pre_fix_exception_import'] = exc_import
+        decisions['pre_fix_exception_name'] = exc_type
+
+    # Authentication mode (only prompt when login is required and interactive).
+    default_auth_mode = 'test_user' if requires_login else 'none'
+    if requires_login and not args.yes:
+        auth_choice = _prompt_with_default(
+            'Authentication mode (test_user/none)',
+            default_auth_mode,
+        ).lower()
+        if auth_choice not in {'test_user', 'none'}:
+            print(f"error: invalid auth_mode {auth_choice!r}; expected 'test_user' or 'none'.", file=sys.stderr)
+            return 2
+        decisions['auth_mode'] = auth_choice
+    else:
+        decisions['auth_mode'] = default_auth_mode
+
+    # Path parameters (auto-suggest invalid UUID when inferred).
+    if path_converters:
+        if suggested_path_kwargs is not None:
+            print(f'  Suggested path parameters: {json.dumps(suggested_path_kwargs)}')
+            if args.yes:
+                decisions['path_kwargs'] = dict(suggested_path_kwargs)
+            else:
+                raw_pk = _prompt_with_default(
+                    'Path parameter JSON object',
+                    json.dumps(suggested_path_kwargs),
+                )
+                try:
+                    parsed_pk = json.loads(raw_pk)
+                except ValueError as exc:
+                    print(f'error: invalid JSON for path_kwargs: {exc}', file=sys.stderr)
+                    return 2
+                decisions['path_kwargs'] = parsed_pk
+        elif args.yes:
+            print(
+                'error: route requires path parameters that could not be inferred; '
+                'run interactively without --yes.',
+                file=sys.stderr,
+            )
+            return 2
+        else:
+            conv_names = [c['name'] for c in path_converters]
+            raw_pk = _prompt_with_default(
+                f'Path parameter JSON object for {conv_names}',
+                None,
+            )
+            try:
+                decisions['path_kwargs'] = json.loads(raw_pk)
+            except ValueError as exc:
+                print(f'error: invalid JSON for path_kwargs: {exc}', file=sys.stderr)
+                return 2
+
+    # Write-endpoint JSON body.
+    if validated['method'] in {'POST', 'PUT', 'PATCH'}:
+        if args.yes:
+            decisions['json_body'] = {}
+        else:
+            raw_body = _prompt_with_default('Request JSON body', '{}')
+            try:
+                decisions['json_body'] = json.loads(raw_body)
+            except ValueError as exc:
+                print(f'error: invalid JSON body: {exc}', file=sys.stderr)
+                return 2
+
+    # Expected post-fix HTTP status (developer decision).
+    suggested_status: int | None = None
+    if args.expected_status is not None:
+        expected_status = args.expected_status
+    else:
+        if response_mode == 'drf_response' and repro.get('pre_fix_status_code', {}).get('value'):
+            suggested_status = int(repro['pre_fix_status_code']['value'])
+        elif exc_type in {'ValidationError', 'DoesNotExist'}:
+            suggested_status = 404
+        if args.yes:
+            if suggested_status is None:
+                print(
+                    'error: expected_status could not be inferred; pass --expected-status '
+                    'or run interactively without --yes.',
+                    file=sys.stderr,
+                )
+                return 2
+            expected_status = suggested_status
+        else:
+            default_status_str = str(suggested_status) if suggested_status is not None else None
+            raw_status = _prompt_with_default('Expected post-fix HTTP status', default_status_str)
+            try:
+                expected_status = int(raw_status)
+            except ValueError:
+                print(f'error: expected status must be an integer (got {raw_status!r}).', file=sys.stderr)
+                return 2
+    decisions['expected_status'] = expected_status
+
+    store_path = Path(opts['store'])
+    try:
+        store = load_approved_store(store_path, workflow_config=config)
+        recipe, _ = assemble_approved_recipe(
+            draft,
+            decisions,
+            existing_policies=store['policies'],
+            use_policies=False,
+            workflow_config=config,
+        )
+    except (ApprovedStoreError, GeneratedTestValidationError, InvalidDraftIncidentError, ValueError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+
+    if not args.yes:
+        confirm = _prompt_with_default(
+            f"Save recipe '{recipe['contract_id']}' and run reproduction test? (y/n)",
+            'y',
+        ).lower()
+        if confirm not in {'y', 'yes'}:
+            print('Cancelled — no recipe saved and no tests generated.')
+            return 0
+
+    try:
+        save_approved_contract(
+            recipe,
+            path=store_path,
+            allow_replace=args.replace,
+            workflow_config=config,
+        )
+        contracts = {
+            (
+                recipe['match']['method'].upper(),
+                recipe['match']['route'].lstrip('/'),
+                recipe['match']['exception_type'],
+            ): _recipe_to_contract(recipe, config)
+        }
+        repro_test = generate_test_for_incident(
+            validated,
+            mode='reproduce',
+            contracts=contracts,
+            workflow_config=config,
+        )
+        reg_test = generate_test_for_incident(
+            validated,
+            mode='regression',
+            contracts=contracts,
+            workflow_config=config,
+        )
+    except (ApprovedStoreError, GeneratedTestValidationError, ValueError) as exc:
+        print(f'error: {exc}', file=sys.stderr)
+        return 2
+
+    out_dir = Path(opts['out_dir'])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    repro_path = out_dir / repro_test.filename
+    reg_path = out_dir / reg_test.filename
+    repro_path.write_text(repro_test.code, encoding='utf-8')
+    reg_path.write_text(reg_test.code, encoding='utf-8')
+
+    print(f"\nSaved approved recipe '{recipe['contract_id']}' to {store_path}")
+    print(f'Generated reproduction test: {repro_path}')
+    print(f'Generated regression test:   {reg_path}')
+
+    contract = _recipe_to_contract(recipe, config)
+    env_overrides = _build_pytest_env(opts, settings_module=orig_settings)
+    exit_code, output, junit_xml = run_local_pytest(
+        repro_path,
+        timeout_seconds=args.timeout,
+        env_overrides=env_overrides or None,
+        bootstrap_django=opts['bootstrap_django'],
+        test_db=args.test_db,
+    )
+    if exit_code is None:
+        result, category, summary = 'blocked', 'timeout', safe_summary(output)
+    else:
+        result, category, summary = classify_pytest_outcome(
+            'reproduction',
+            exit_code,
+            output,
+            generator_mode='reproduce',
+            response_mode=contract.response_mode,
+            expected_exception=contract.pre_fix_exception_name or validated['exception_type'],
+            junit_xml=junit_xml,
+            forbidden_patterns=contract.forbidden_response_patterns,
+            extra_fixture_markers=config.fixture_error_markers,
+            pre_fix_status_code=contract.pre_fix_status_code,
+            expected_status=contract.expected_status,
+        )
+
+    payload = {
+        'contract_id': repro_test.contract_id,
+        'test_sha256': sha256_text(repro_test.code),
+        'generator_version': GENERATOR_VERSION,
+        'phase': 'reproduction',
+        'result': result,
+        'failure_category': category,
+        'failure_summary': summary,
+    }
+    print('\nReproduction phase result:')
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+    if submit and client is not None:
+        report_res = client.report_verification(incident_id, payload)
+        if not report_res.sent:
+            print(f'error: failed to submit report to BFL ({report_res.reason}).', file=sys.stderr)
+            return 2
+
+    db_flag = f' --test-db {args.test_db}' if args.test_db != 'default' else ''
+    src_flag = (
+        f'--incident-id {validated["id"]}'
+        if args.incident_id is not None
+        else f'--incident-json {args.incident_json}'
+    )
+    submit_flag = ' --no-submit' if args.no_submit else ''
+    print('\nNext steps to verify all 3 phases:')
+    print(f'  1. Fix the bug in your application, then run:')
+    print(f'     bfl-local verify {src_flag} --phase fixed{db_flag}{submit_flag}')
+    print(f'  2. Optionally reintroduce the bug to prove the test catches it:')
+    print(f'     bfl-local verify {src_flag} --phase reintroduced{db_flag}{submit_flag}')
+    return 0 if result == 'passed' else 1
+
+
+def _recipe_to_contract(recipe: dict[str, Any], config: WorkflowConfig):
+    from .approved_store import recipe_to_test_contract
+
+    return recipe_to_test_contract(recipe, workflow_config=config)
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     from .approved_store import ApprovedStoreError, load_approved_contracts_by_key
     from .generator import (
@@ -455,6 +838,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         InvalidIncidentMetadataError,
         generate_test_for_incident,
         match_contract,
+        normalize_route,
         validate_incident_metadata,
     )
     from .verifier import (
@@ -465,7 +849,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     )
 
     opts = _resolve_options(args)
-    _setup_django(opts['settings'], opts['pythonpath'])
+    orig_settings = _setup_django(opts['settings'], opts['pythonpath'], test_db=args.test_db)
+    if _check_sqlite_or_error(args.test_db) != 0:
+        return 2
     config = _load_workflow_config(opts['workflow_config'])
     submit = not args.no_submit
     raw_incident, client = _load_incident_arg(args)
@@ -513,27 +899,28 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f'error: {exc}', file=sys.stderr)
         return 2
 
+    saved_route = normalize_route(contract.match.route)
+    if generated.effective_route and generated.effective_route != saved_route:
+        print(
+            f"note: accepted route tightening for '{generated.contract_id}': "
+            f"'{saved_route}' -> '{generated.effective_route}'.",
+            file=sys.stderr,
+        )
+
     out_dir = Path(opts['out_dir'])
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / generated.filename
     target.write_text(generated.code, encoding='utf-8')
     test_sha256 = sha256_text(generated.code)
 
-    env_overrides: dict[str, str] = {}
-    if opts['pythonpath']:
-        existing = os.environ.get('PYTHONPATH', '')
-        parts = [str(Path(p).resolve()) for p in opts['pythonpath']]
-        if existing:
-            parts.append(existing)
-        env_overrides['PYTHONPATH'] = os.pathsep.join(parts)
-    if opts['settings']:
-        env_overrides['DJANGO_SETTINGS_MODULE'] = opts['settings']
+    env_overrides = _build_pytest_env(opts, settings_module=orig_settings)
 
     exit_code, output, junit_xml = run_local_pytest(
         target,
         timeout_seconds=args.timeout,
         env_overrides=env_overrides or None,
         bootstrap_django=opts['bootstrap_django'],
+        test_db=args.test_db,
     )
     if exit_code is None:
         result, category, summary = 'blocked', 'timeout', safe_summary(output)
@@ -623,7 +1010,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument('--no-submit', action='store_true')
     p_ver.add_argument('--bootstrap-django', action='store_true', default=None)
     p_ver.add_argument('--workflow-config', default=None)
+    p_ver.add_argument('--test-db', choices=('default', 'sqlite'), default='default')
     p_ver.set_defaults(func=_cmd_verify)
+
+    p_wiz = sub.add_parser(
+        'wizard',
+        help='Guided flow to approve a recipe, generate tests, and run reproduction.',
+    )
+    _add_common_args(p_wiz)
+    _add_incident_source_args(p_wiz)
+    p_wiz.add_argument('--store', default=None)
+    p_wiz.add_argument('--out-dir', default=None)
+    p_wiz.add_argument('--timeout', type=int, default=DEFAULT_PYTEST_TIMEOUT)
+    p_wiz.add_argument('--no-submit', action='store_true')
+    p_wiz.add_argument('--bootstrap-django', action='store_true', default=None)
+    p_wiz.add_argument('--workflow-config', default=None)
+    p_wiz.add_argument('--test-db', choices=('default', 'sqlite'), default='default')
+    p_wiz.add_argument('--expected-status', type=int, default=None)
+    p_wiz.add_argument('--replace', action='store_true')
+    p_wiz.add_argument('--yes', action='store_true')
+    p_wiz.set_defaults(func=_cmd_wizard)
 
     return parser
 

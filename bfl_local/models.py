@@ -23,6 +23,9 @@ _UPLOAD_FILENAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.png$')
 _UPLOAD_SUPPORTED_KINDS = frozenset({'synthetic_png'})
 _UPLOAD_SUPPORTED_METHODS = frozenset({'post', 'put', 'patch'})
 _MAX_UPLOAD_DIMENSION = 64
+_SIMPLE_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_CTRL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]+')
+SUPPORTED_AUTH_MODES = frozenset({'none', 'test_user', 'fixture'})
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,10 @@ class TestContract:
     requires_db: bool = True
     multipart_upload: dict[str, Any] | None = None
     pre_fix_status_code: int | None = None
+    test_client: str = 'auto'
+    auth_user_ctx_key: str | None = None
+    path_kwargs: dict[str, str | int] | None = None
+    auth_mode: str = 'none'
 
 
 @dataclass(frozen=True)
@@ -163,3 +170,32 @@ def validate_multipart_upload(
         'width': spec['width'],
         'height': spec['height'],
     }
+
+
+def validate_path_kwargs(
+    spec: Any,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, str | int] | None:
+    """Strictly validate declarative URL reverse() path_kwargs primitives."""
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise error_cls('path_kwargs must be a JSON object or null.')
+    cleaned: dict[str, str | int] = {}
+    for key, value in spec.items():
+        if not isinstance(key, str) or not _SIMPLE_IDENT_RE.fullmatch(key):
+            raise error_cls(
+                f'Invalid path_kwargs key {key!r}; must be a valid identifier.'
+            )
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise error_cls(
+                f'path_kwargs[{key!r}] must be a string or integer.'
+            )
+        if isinstance(value, str):
+            if not value or len(value) > 200 or _CTRL_CHARS_RE.search(value):
+                raise error_cls(
+                    f'path_kwargs[{key!r}] must be a non-empty string (<=200 chars) without control characters.'
+                )
+        cleaned[key] = value
+    return cleaned

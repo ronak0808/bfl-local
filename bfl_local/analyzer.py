@@ -312,6 +312,7 @@ def _discover_models(base_dir: Path) -> tuple[dict[str, dict[str, Any]], set[str
                     {
                         'name': field.name,
                         'type': field_type,
+                        'primary_key': bool(getattr(field, 'primary_key', False)),
                         'null': bool(getattr(field, 'null', False)),
                         'blank': bool(getattr(field, 'blank', False)),
                         'unique': bool(getattr(field, 'unique', False)),
@@ -503,6 +504,20 @@ def _resolve_function_methods(
     if restricted is not None:
         return sorted(restricted)
     return ['GET']
+
+
+def _view_requires_login(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    base_classes: list[str],
+) -> bool:
+    if 'LoginRequiredMixin' in base_classes:
+        return True
+    if func_node is None:
+        return False
+    for decorator in func_node.decorator_list:
+        if _decorator_target_name(decorator) == 'login_required':
+            return True
+    return False
 
 
 def _resolve_drf_methods(view_class: type | None, view_func: Any) -> list[str]:
@@ -853,6 +868,7 @@ def _discover_endpoints(
             methods = _resolve_drf_methods(view_class, callback)
             view_line = class_node.lineno if class_node is not None else None
             view_kind = 'cbv'
+            requires_login = _view_requires_login(None, base_classes)
         else:
             perm_classes = 'unknown'
             auth_classes = 'unknown'
@@ -861,6 +877,7 @@ def _discover_endpoints(
             methods = _resolve_function_methods(func_node, callback)
             view_line = func_node.lineno if func_node is not None else None
             view_kind = 'function' if callable(callback) else 'unknown'
+            requires_login = _view_requires_login(func_node, base_classes)
 
         for method in methods:
             handler_nodes: list[ast.AST] = []
@@ -924,6 +941,7 @@ def _discover_endpoints(
                         'serializer_class': serializer_class,
                         'permission_classes': perm_classes,
                         'authentication_classes': auth_classes,
+                        'requires_login': requires_login,
                     },
                     'request': {
                         'data_keys': ast_info['data_keys'],
@@ -1175,9 +1193,14 @@ def _discover_project_metadata(base_dir: Path, local_app_labels: set[str]) -> di
         elif raw_mode is not None:
             bfl_mode = 'unknown'
 
+    databases = getattr(settings, 'DATABASES', {})
+    default_db = databases.get('default', {}) if isinstance(databases, dict) else {}
+    db_engine = str(default_db.get('ENGINE') or 'unknown') if isinstance(default_db, dict) else 'unknown'
+
     return {
         'settings_module': str(getattr(settings, 'SETTINGS_MODULE', '') or 'unknown'),
         'base_dir_name': base_dir.name,
+        'db_engine': db_engine,
         'installed_apps': list(getattr(settings, 'INSTALLED_APPS', ())),
         'local_apps': sorted(local_app_labels),
         'drf': {

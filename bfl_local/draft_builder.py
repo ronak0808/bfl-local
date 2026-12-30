@@ -225,6 +225,40 @@ def _source_ref(ep: dict[str, Any]) -> str | None:
     return src
 
 
+def _suggest_invalid_uuid_path_kwargs(
+    path_converters: list[dict[str, Any]],
+    model_labels: list[str],
+    models_map: dict[str, dict[str, Any]],
+    exc_type: str,
+) -> tuple[dict[str, str] | None, list[str]]:
+    """Suggest an invalid UUID string when a <str:param> hits a model with a UUIDField PK."""
+    if exc_type != 'ValidationError' or not path_converters:
+        return None, []
+    str_params = [
+        c['name'] for c in path_converters if c.get('converter') == 'str' and c.get('name')
+    ]
+    if not str_params:
+        return None, []
+
+    uuid_pk_models: list[str] = []
+    for label in sorted(model_labels):
+        model = models_map.get(label)
+        if not model:
+            continue
+        for field in model.get('fields', ()):
+            if field.get('primary_key') and field.get('type') == 'UUIDField':
+                uuid_pk_models.append(f"{label}.{field.get('name', 'pk')}")
+    if not uuid_pk_models:
+        return None, []
+
+    suggested = {name: 'not-a-uuid' for name in str_params}
+    evidence = [
+        f"ValidationError with <str:{name}> path converter and UUIDField PK ({', '.join(uuid_pk_models)})."
+        for name in str_params
+    ]
+    return suggested, evidence
+
+
 def _collect_model_constraints(
     model_labels: list[str],
     models_map: dict[str, dict[str, Any]],
@@ -476,20 +510,45 @@ def build_draft_contract(
             source=src_ref,
         )
 
+    requires_login = bool(ep.get('view', {}).get('requires_login', False))
+    suggested_path_kwargs, uuid_path_evidence = _suggest_invalid_uuid_path_kwargs(
+        path_converters, model_labels, models_map, exc_type
+    )
     if path_converters:
-        path_params_field = _field_entry(
-            'needs_decision',
-            {
-                'converters': path_converters,
-                'values': None,
-            },
-            evidence=[
-                f"Route defines path parameter '<{c['converter']}:{c['name']}>'."
-                for c in path_converters
-            ],
-            source=src_ref,
-            note='Bind parameter values from the chosen fixture/seed record.',
-        )
+        if suggested_path_kwargs is not None:
+            path_params_field = _field_entry(
+                'inferred',
+                {
+                    'converters': path_converters,
+                    'values': suggested_path_kwargs,
+                },
+                evidence=[
+                    *(
+                        f"Route defines path parameter '<{c['converter']}:{c['name']}>'."
+                        for c in path_converters
+                    ),
+                    *uuid_path_evidence,
+                ],
+                source=src_ref,
+                note=(
+                    'Inferred invalid UUID string from <str:...> route + UUIDField PK + '
+                    'ValidationError; confirm before approving.'
+                ),
+            )
+        else:
+            path_params_field = _field_entry(
+                'needs_decision',
+                {
+                    'converters': path_converters,
+                    'values': None,
+                },
+                evidence=[
+                    f"Route defines path parameter '<{c['converter']}:{c['name']}>'."
+                    for c in path_converters
+                ],
+                source=src_ref,
+                note='Bind parameter values from the chosen fixture/seed record.',
+            )
     else:
         path_params_field = _field_entry(
             'discovered',
@@ -709,6 +768,16 @@ def build_draft_contract(
                 existing_tests,
                 evidence=['Tests calling reverse() on this URL name.'] if existing_tests else [],
             ),
+            'requires_login': _field_entry(
+                'discovered',
+                requires_login,
+                evidence=(
+                    ['View is protected by @login_required or LoginRequiredMixin.']
+                    if requires_login
+                    else ['No @login_required decorator or LoginRequiredMixin detected.']
+                ),
+                source=src_ref,
+            ),
         },
         'failure_evidence': {
             'exception_type': _field_entry(
@@ -740,6 +809,16 @@ def build_draft_contract(
                 'discovered' if not is_drf_api_exc else 'discovered',
                 exc_type,
                 evidence=[f"Reported by incident metadata ({match_result['exception_match']})."],
+                source=src_ref,
+            ),
+            'auth_mode': _field_entry(
+                'inferred' if requires_login else 'discovered',
+                'test_user' if requires_login else 'none',
+                evidence=(
+                    ['View requires login; suggest creating a temporary test user with force_login().']
+                    if requires_login
+                    else ['No login requirement detected on view.']
+                ),
                 source=src_ref,
             ),
         },

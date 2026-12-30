@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bfl-local"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local Django static analyzer, regression-test recipe generator, and JUnit verifier for Backend Failure Lens."
 readme = "README.md"
 license = "MIT"
