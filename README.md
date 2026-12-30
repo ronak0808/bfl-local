@@ -2,13 +2,13 @@
 
 Local Django static analyzer, incident-guided draft builder, approved JSON recipe workflow, deterministic `pytest` regression-test generator, and structured JUnit XML verifier for **Backend Failure Lens (BFL)**.
 
-> **Status:** Version `0.1.0` prepared for release (MIT License) — **not yet published** on PyPI or GitHub Releases.
+> **Status:** Version `0.1.1` prepared for release (MIT License). Previous release `v0.1.0` is published on GitHub Releases; not yet published on PyPI.
 
 `bfl-local` is a standalone package independent from `bfl-sdk`. All source inspection, recipe approval, test generation, and test execution stay strictly on the developer's machine.
 
 ## Installation
 
-> **Release status:** Version `0.1.0` is prepared for release under the MIT License and is **not yet published** on PyPI or GitHub Releases.
+> **Release status:** Version `0.1.1` is prepared for release under the MIT License (not yet published on PyPI).
 
 ### From release wheel files (recommended once released)
 
@@ -16,10 +16,10 @@ Install `bfl-local` by itself for offline workflows (`--incident-json` and `--no
 
 ```bash
 # Offline workflow only (no bfl-sdk required)
-pip install /path/to/bfl_local-0.1.0-py3-none-any.whl
+pip install /path/to/bfl_local-0.1.1-py3-none-any.whl
 
 # Full workflow with BFL server integration
-pip install /path/to/bfl_sdk-0.1.0-py3-none-any.whl /path/to/bfl_local-0.1.0-py3-none-any.whl
+pip install /path/to/bfl_sdk-0.1.0-py3-none-any.whl /path/to/bfl_local-0.1.1-py3-none-any.whl
 ```
 
 Verify checksums against the published `SHA256SUMS.txt` before installing.

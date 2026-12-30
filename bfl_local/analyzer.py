@@ -438,6 +438,73 @@ def _get_cached_ast(
     return ast_cache[resolved]
 
 
+def _extract_method_literals(node: ast.AST) -> set[str] | None:
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return None
+    methods: set[str] = set()
+    for elt in node.elts:
+        if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+            return None
+        lowered = elt.value.strip().lower()
+        if not lowered:
+            return None
+        if lowered not in _IGNORED_HTTP_METHODS:
+            methods.add(lowered.upper())
+    return methods
+
+
+def _decorator_target_name(decorator: ast.AST) -> str | None:
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return None
+
+
+def _resolve_function_methods(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef | None,
+    callback: Any,
+) -> list[str]:
+    if not callable(callback) or func_node is None:
+        return ['UNKNOWN']
+
+    restricted: set[str] | None = None
+    for decorator in func_node.decorator_list:
+        name = _decorator_target_name(decorator)
+        allowed: set[str] | None = None
+        if name in {'require_GET', 'require_safe'}:
+            allowed = {'GET'}
+        elif name == 'require_POST':
+            allowed = {'POST'}
+        elif name == 'require_http_methods':
+            if not isinstance(decorator, ast.Call) or len(decorator.args) != 1:
+                return ['UNKNOWN']
+            parsed = _extract_method_literals(decorator.args[0])
+            if not parsed:
+                return ['UNKNOWN']
+            allowed = parsed
+        elif name == 'api_view':
+            if not isinstance(decorator, ast.Call) or len(decorator.args) == 0:
+                allowed = {'GET'}
+            elif len(decorator.args) == 1:
+                parsed = _extract_method_literals(decorator.args[0])
+                if not parsed:
+                    return ['UNKNOWN']
+                allowed = parsed
+            else:
+                return ['UNKNOWN']
+
+        if allowed is not None:
+            restricted = allowed if restricted is None else (restricted & allowed)
+            if not restricted:
+                return ['UNKNOWN']
+
+    if restricted is not None:
+        return sorted(restricted)
+    return ['GET']
+
+
 def _resolve_drf_methods(view_class: type | None, view_func: Any) -> list[str]:
     if view_class is None:
         return ['UNKNOWN']
@@ -790,8 +857,8 @@ def _discover_endpoints(
             perm_classes = 'unknown'
             auth_classes = 'unknown'
             base_classes = []
-            methods = ['UNKNOWN']
             func_node = _extract_function_node(tree, view_name)
+            methods = _resolve_function_methods(func_node, callback)
             view_line = func_node.lineno if func_node is not None else None
             view_kind = 'function' if callable(callback) else 'unknown'
 

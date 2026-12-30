@@ -409,3 +409,64 @@ def test_pre_fix_status_code_validation_generation_and_verifier():
         expected_status=502,
         junit_xml=xml_wrong,
     )[:2] == ('failed', 'assertion_failure')
+
+
+def test_function_view_http_method_detection():
+    import ast
+    from bfl_local.analyzer import _resolve_function_methods
+
+    def _parse_func(src: str):
+        tree = ast.parse(src)
+        return tree.body[0]
+
+    def dummy(request):
+        return None
+
+    # Unrestricted Django FBVs (including auth-wrapped) default to GET.
+    assert _resolve_function_methods(
+        _parse_func('def like_listing_view(request, id):\n    pass\n'),
+        dummy,
+    ) == ['GET']
+    assert _resolve_function_methods(
+        _parse_func('@login_required\ndef like_listing_view(request, id):\n    pass\n'),
+        dummy,
+    ) == ['GET']
+
+    # Explicit Django method decorators are respected accurately.
+    assert _resolve_function_methods(
+        _parse_func('@require_POST\ndef submit(request):\n    pass\n'),
+        dummy,
+    ) == ['POST']
+    assert _resolve_function_methods(
+        _parse_func('@login_required\n@http.require_GET\ndef detail(request):\n    pass\n'),
+        dummy,
+    ) == ['GET']
+    assert _resolve_function_methods(
+        _parse_func('@require_safe\ndef safe_view(request):\n    pass\n'),
+        dummy,
+    ) == ['GET']
+    assert _resolve_function_methods(
+        _parse_func('@require_http_methods(["POST", "PUT", "HEAD"])\ndef mutate(request):\n    pass\n'),
+        dummy,
+    ) == ['POST', 'PUT']
+
+    # Dynamic or contradictory restrictions stay UNKNOWN instead of falsely defaulting to GET.
+    assert _resolve_function_methods(
+        _parse_func('@require_http_methods(ALLOWED_METHODS)\ndef dyn(request):\n    pass\n'),
+        dummy,
+    ) == ['UNKNOWN']
+    assert _resolve_function_methods(
+        _parse_func('@require_http_methods(["OPTIONS"])\ndef opt(request):\n    pass\n'),
+        dummy,
+    ) == ['UNKNOWN']
+    assert _resolve_function_methods(
+        _parse_func('@require_GET\n@require_POST\ndef impossible(request):\n    pass\n'),
+        dummy,
+    ) == ['UNKNOWN']
+
+    # Missing AST source or non-callable callback stays UNKNOWN.
+    assert _resolve_function_methods(None, dummy) == ['UNKNOWN']
+    assert _resolve_function_methods(
+        _parse_func('def v(request):\n    pass\n'),
+        object(),
+    ) == ['UNKNOWN']
